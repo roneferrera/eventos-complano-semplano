@@ -13,7 +13,7 @@ import streamlit as st
 # ==============================
 # VERSÃO
 # ==============================
-VERSAO = "V1.9"
+VERSAO = "V1.10"
 
 # ==============================
 # EXIBIÇÃO
@@ -679,6 +679,7 @@ def processar_leiaute_horizontal(df, layout, cod_empresa, competencia, log):
     - Sem plano de saúde            -> 10 (+ 11)
     - Com plano de saúde            -> 10 (+ 11) + 20 + 25 (eventos de plano, sem faltas)
     - Serviço                       -> 10 (total) + 11 + 40 (por serviço) + Alocacao.txt
+    - Serviço sem eventos           -> somente Alocacao.txt (uma linha por data da troca)
     - Com plano de saúde e serviço  -> todas as regras acima
     """
     cab1, cab2, linha_plano, linha_cnpj, linha_dados = localizar_estrutura(df)
@@ -689,19 +690,22 @@ def processar_leiaute_horizontal(df, layout, cod_empresa, competencia, log):
 
     (col_tipo, col_emp, col_dep, col_nome,
      col_serv, col_desc_serv, col_data, eventos) = detectar_colunas(df, cab1, cab2)
-    if not eventos:
-        raise ValueError("Nenhum evento foi identificado no cabeçalho.")
     if col_data is not None and col_serv is None:
         raise ValueError(
             "A coluna 'Data da Troca' foi encontrada, mas a coluna 'Código Serviço' não. "
             "Verifique o cabeçalho da planilha."
         )
+    so_alocacao = not eventos and col_data is not None
+    if not eventos and not so_alocacao:
+        raise ValueError("Nenhum evento foi identificado no cabeçalho.")
 
     tem_plano = (linha_plano is not None) or (col_dep is not None)
     tem_serv  = col_serv is not None
     modelo    = MODELOS[(tem_plano, tem_serv)]
     log.append(f"Modelo identificado: {modelo}")
     log.append(f"Colunas de eventos detectadas: {len(eventos)}")
+    if so_alocacao:
+        log.append("Planilha sem eventos — será gerado somente o arquivo de alocação.")
 
     def _desc_col(c):
         return f"col {c + 1}" if c is not None else "não encontrada"
@@ -991,6 +995,7 @@ def processar_leiaute_horizontal(df, layout, cod_empresa, competencia, log):
         for r25 in reg25_saude[chave]:
             linhas_saida.append(r25)
 
+    # Ordena por empregado e data da troca (da mais antiga para a mais recente)
     linhas_aloc = []
     for (emp, dt), (serv, _) in sorted(alocacoes.items(), key=lambda x: x[0]):
         linhas_aloc.append(ALOC_SEPARADOR.join([
@@ -1311,6 +1316,7 @@ def processar_varios(arquivos, log):
     aloc_vistas  = {}
     erros        = []
     for chave in sorted(grupos):
+        aloc_grupo = []
         for r in grupos[chave]:
             linhas_final.extend(r["linhas"])
             for linha_aloc in r["aloc"]:
@@ -1319,7 +1325,7 @@ def processar_varios(arquivos, log):
                 anterior = aloc_vistas.get(k)
                 if anterior is None:
                     aloc_vistas[k] = (serv, r["nome"])
-                    aloc_final.append(linha_aloc)
+                    aloc_grupo.append((int(func), datetime.strptime(dt, "%d/%m/%Y"), linha_aloc))
                 elif anterior[0] != serv:
                     r["resumo"]["Situação"] = "ERRO — alocação conflitante"
                     erros.append(
@@ -1327,6 +1333,7 @@ def processar_varios(arquivos, log):
                         f"mesma data da troca ({dt}) — serviço {anterior[0]} na planilha "
                         f"'{anterior[1]}' e serviço {serv} na planilha '{r['nome']}'."
                     )
+        aloc_final.extend(linha for _, _, linha in sorted(aloc_grupo, key=lambda x: x[:2]))
 
     for e in erros:
         log.append(f"ERRO: {e}")
@@ -1387,8 +1394,8 @@ def montar_instrucoes():
     if plano:
         p.append("<li><b>Com plano de saúde</b> — quando houver valores de plano de saúde "
                  "por titular e dependentes.</li>")
-    p.append("<li><b>Serviço</b> — quando houver alocação e/ou rateio de valores por serviço "
-             "(tomador/obra).</li>")
+    p.append("<li><b>Serviço</b> — quando houver alocação (troca de serviço) e/ou rateio de "
+             "valores por serviço (tomador/obra).</li>")
     if plano:
         p.append("<li><b>Com plano de saúde e serviço</b> — junta as duas situações acima.</li>")
     p.append("</ul>")
@@ -1402,8 +1409,9 @@ def montar_instrucoes():
              "empresa, a competência e as rubricas desejadas e exporte em "
              "<b>Excel (.xlsx ou .xls)</b>.</p>")
     p.append("<p>Os dados de alocação e/ou rateio de valores são lançados na própria planilha. "
-             "Se o colaborador tiver <b>mais de um serviço</b> na competência, "
-             "<b>duplique a linha desse colaborador</b> na planilha — uma linha para cada serviço.</p>")
+             "Se o colaborador tiver <b>mais de um serviço ou mais de uma data da troca</b> na "
+             "competência, <b>duplique a linha desse colaborador</b> na planilha — uma linha para "
+             "cada serviço/data.</p>")
     p.append("<p>Os valores informados em cada evento serão lançados para o "
              "<b>serviço correspondente daquela linha</b>.</p>")
 
@@ -1415,6 +1423,13 @@ def montar_instrucoes():
              "<b>um único TXT de Eventos</b> com todas as empresas — cada empresa em um bloco, "
              "com cada registro 10 seguido dos seus registros filhos, e só depois a próxima "
              "empresa — e <b>um único Alocacao.txt</b>.</p>")
+    p.append("<p>Se não houver valores nos eventos e somente trocas de serviço, aparece apenas o "
+             "botão <b>⬇ Baixar TXT de Troca de Serviço (Alocação)</b>.</p>")
+    p.append("<p>Nome dos arquivos: código da empresa, tipo e competência. Ex.: "
+             "<code>0000000632_Eventos_202612.txt</code> e "
+             "<code>0000000632_Alocacao_202612.txt</code>. Com várias empresas o início vira "
+             "<code>3_empresas</code>; com várias competências o final vira "
+             "<code>varias_competencias</code>.</p>")
 
     p.append("<h4>🔹 Passo 5 — Importar no Domínio</h4>")
     p.append("<ol>")
@@ -1428,7 +1443,7 @@ def montar_instrucoes():
         "na linha correspondente da tabela.</li>"
     )
     p.append(
-        "<li><b>Eventos</b> → Folha → Utilitários → Importação → de Arquivo Texto → "
+        "<li><b>Eventos</b> (se gerado) → Folha → Utilitários → Importação → de Arquivo Texto → "
         "<b>De Lançamentos</b>.<br>"
         "Importe os eventos <b>somente após</b> a importação ou digitação da alocação dos "
         "serviços da competência.</li>"
@@ -1465,11 +1480,19 @@ def montar_instrucoes():
     p.append("<ul>")
     p.append("<li><b>Código Serviço</b>: código do serviço em que o valor da linha será lançado.</li>")
     p.append("<li><b>Descrição Serviço</b>: apenas para conferência; não é importada.</li>")
-    p.append("<li><b>Data da Troca</b>: data em que o colaborador passou a atuar no serviço. "
-             "Quando preenchida, gera o arquivo de alocação.</li>")
+    p.append("<li><b>Data da Troca</b>: data (DD/MM/AAAA) em que o colaborador passou a atuar no "
+             "serviço. Quando preenchida, gera o arquivo de alocação e exige o "
+             "<b>Código Serviço</b> na mesma linha.</li>")
     p.append("<li>Código Serviço em branco: lançamento normal, sem vínculo com serviço.</li>")
+    p.append("<li>Código Serviço sem Data da Troca: o valor é rateado para o serviço "
+             "(registro 40), mas não gera alocação.</li>")
     p.append("<li>Se uma rubrica do colaborador tiver serviço em uma linha, informe o serviço "
              "em todas as linhas dessa rubrica.</li>")
+    p.append("<li><b>Somente alocação</b>: para várias trocas do mesmo colaborador, use uma "
+             "linha para cada data da troca e deixe os eventos em branco (ou gere o relatório "
+             "sem rubricas). Nesse caso é liberado só o download do <b>Alocacao.txt</b>, com "
+             "uma linha por data, organizadas por colaborador e data (da mais antiga para a "
+             "mais recente), mesmo que estejam fora de ordem na planilha.</li>")
     p.append("<li>Pré-requisitos no Domínio: serviços cadastrados e "
              "<b>Parâmetros → Geral → Cálculo → Rateio por serviço = Sim</b>.</li>")
     p.append("</ul>")
@@ -1483,7 +1506,7 @@ def montar_instrucoes():
                  "com Código Dependente.</li>")
         p.append("<li>Eventos de plano de saúde <b>não são rateados</b> por serviço e "
                  "não aceitam datas de falta.</li>")
-        p.append("<li>No modelo com serviço, informe serviço e data da troca "
+        p.append("<li>Código Serviço, Data da Troca e datas de falta: informe "
                  "<b>somente na linha do titular</b>.</li>")
         p.append("</ul>")
 
@@ -1503,7 +1526,8 @@ def montar_instrucoes():
     p.append("<li>Linhas repetidas (mesmo colaborador, serviço e data) geram uma única alocação.</li>")
     p.append(f"<li>Códigos de empresa, empregado e serviço na alocação: até "
              f"<b>{ALOC_MAX_DIGITOS} dígitos</b>.</li>")
-    p.append("<li>Confira se as datas informadas pertencem à competência da planilha.</li>")
+    p.append("<li>Data da troca ou de falta posterior à competência gera <b>aviso</b> no log "
+             "(o arquivo é gerado mesmo assim) — confira antes de importar.</li>")
     p.append("</ul>")
 
     # ---------------- DETALHES TÉCNICOS (FIM) ----------------
@@ -1516,37 +1540,51 @@ def montar_instrucoes():
     p.append("<tr><td>Sem plano de saúde</td><td>10 + 11</td><td>—</td></tr>")
     if plano:
         p.append("<tr><td>Com plano de saúde</td><td>10 + 11 + 20 + 25</td><td>—</td></tr>")
-    p.append("<tr><td>Serviço</td><td>10 + 11 + 40</td><td>Alocacao.txt</td></tr>")
+    p.append("<tr><td>Serviço</td><td>10 + 11 + 40</td>"
+             "<td>Alocacao.txt (linhas com Data da Troca)</td></tr>")
+    p.append("<tr><td>Serviço sem eventos (somente alocação)</td><td>—</td>"
+             "<td>Alocacao.txt</td></tr>")
     if plano:
         p.append("<tr><td>Com plano de saúde e serviço</td><td>10 + 11 + 20 + 25 + 40</td>"
-                 "<td>Alocacao.txt</td></tr>")
+                 "<td>Alocacao.txt (linhas com Data da Troca)</td></tr>")
     p.append("<tr><td>Vertical V2 (Relação de Valores)</td><td>10 + 11</td><td>—</td></tr>")
     p.append("</table>")
 
     p.append("<h5>Significado dos registros</h5>")
     p.append("<ul>")
-    p.append("<li><b>10</b> — lançamento do evento (empregado, competência, rubrica, "
-             "tipo de cálculo, valor, empresa).</li>")
+    p.append("<li><b>10</b> — lançamento do evento: "
+             "001-002 = <code>10</code>, 003-012 = empregado, 013-018 = competência "
+             "<code>AAAAMM</code>, 019-027 = rubrica, 028-029 = tipo de cálculo, "
+             "030-038 = valor (2 casas decimais, sem vírgula), 039-048 = empresa.</li>")
     p.append("<li><b>11</b> — dias de faltas / reembolso de faltas: "
              "posições 001-002 = <code>11</code>, 003-010 = data <code>AAAAMMDD</code>, "
              "011 = tipo (<code>1</code> Normal | <code>2</code> DSR). "
              "Um registro por data, logo abaixo do registro 10.</li>")
     if plano:
-        p.append("<li><b>20</b> — CNPJ da operadora de plano de saúde.</li>")
-        p.append("<li><b>25</b> — beneficiário do plano (T = titular, D = dependente) e valor.</li>")
-    p.append("<li><b>40</b> — valor da rubrica por serviço; o registro 10 traz o total.</li>")
+        p.append("<li><b>20</b> — operadora do plano de saúde: "
+                 "001-002 = <code>20</code>, 003-016 = CNPJ.</li>")
+        p.append("<li><b>25</b> — beneficiário do plano: 001-002 = <code>25</code>, "
+                 "003 = tipo (<code>T</code> titular | <code>D</code> dependente), "
+                 "004-013 = código do beneficiário, 014-022 = valor.</li>")
+    p.append("<li><b>40</b> — valor da rubrica por serviço: 001-002 = <code>40</code>, "
+             "003-012 = serviço, 013-021 = rubrica, 022-030 = valor. "
+             "O registro 10 traz o total.</li>")
     p.append("</ul>")
 
     p.append("<h5>Várias planilhas no mesmo TXT</h5>")
     p.append("<p>Cada planilha é convertida separadamente, com as mesmas regras. No TXT final as "
              "empresas ficam em ordem de <b>código da empresa e competência</b>; dentro de cada "
-             "empresa, a ordem é a mesma da conversão individual (registro 10 seguido dos "
-             "registros 11, 20, 25 e 40 dele). O código da empresa vai nas posições finais de "
-             "cada registro 10.</p>")
+             "empresa, a ordem é a mesma da conversão individual: cada registro 10 seguido dos "
+             "seus registros 11 e 40; os lançamentos de plano de saúde (10 + 20 + 25) ficam no "
+             "fim do bloco da empresa. O código da empresa vai nas posições 039-048 de cada "
+             "registro 10.</p>")
 
     p.append("<h5>Leiaute do Alocacao.txt</h5>")
     p.append("<p>Campos separados por <b>tabulação</b>, nesta ordem: "
              "<code>Código Empresa | Código Empregado | Código Serviço | Data da Troca (DD/MM/AAAA)</code>. "
+             "Uma linha por data da troca, ordenadas por colaborador e data (da mais antiga para "
+             "a mais recente). Códigos sem zeros à esquerda; a empresa é a do campo "
+             "<b>Código Empresa</b> da planilha. "
              f"Ao criar o layout em <b>De Tabela</b> pela primeira vez, use a tabela "
              f"<code>{ALOC_TABELA}</code> com os campos nessa ordem e salve o layout para "
              "as próximas importações.</p>")
@@ -1716,10 +1754,28 @@ def main():
         if metricas and metricas["planilhas"] > 1:
             qtd_txt = (f" — **{metricas['planilhas']} planilhas / "
                        f"{metricas['empresas']} empresa(s)** no mesmo arquivo")
-        st.success(f"✅ Arquivo(s) gerado(s) com sucesso{modelo_txt}{qtd_txt}")
-        d1, d2 = st.columns(2)
-        with d1:
-            if st.session_state.txt_conv is not None:
+        if st.session_state.txt_conv is None:
+            st.success(
+                f"✅ Arquivo de troca de serviço gerado com sucesso — sem eventos"
+                f"{modelo_txt}{qtd_txt}"
+            )
+            st.download_button(
+                label="⬇ Baixar TXT de Troca de Serviço (Alocação)",
+                data=st.session_state.txt_aloc,
+                file_name=st.session_state.nome_aloc,
+                mime="text/plain",
+                use_container_width=True,
+                type="primary",
+                key="dl_alocacao",
+            )
+            st.info(
+                "ℹ Não há eventos para importar. Importe somente a troca de serviço em "
+                f"De Tabela → `{ALOC_TABELA}`."
+            )
+        else:
+            st.success(f"✅ Arquivo(s) gerado(s) com sucesso{modelo_txt}{qtd_txt}")
+            d1, d2 = st.columns(2)
+            with d1:
                 st.download_button(
                     label="⬇ Baixar TXT de Eventos",
                     data=st.session_state.txt_conv,
@@ -1729,22 +1785,22 @@ def main():
                     type="primary",
                     key="dl_eventos",
                 )
-        with d2:
+            with d2:
+                if st.session_state.txt_aloc is not None:
+                    st.download_button(
+                        label="⬇ Baixar TXT de Alocação",
+                        data=st.session_state.txt_aloc,
+                        file_name=st.session_state.nome_aloc,
+                        mime="text/plain",
+                        use_container_width=True,
+                        type="primary",
+                        key="dl_alocacao",
+                    )
             if st.session_state.txt_aloc is not None:
-                st.download_button(
-                    label="⬇ Baixar TXT de Alocação",
-                    data=st.session_state.txt_aloc,
-                    file_name=st.session_state.nome_aloc,
-                    mime="text/plain",
-                    use_container_width=True,
-                    type="primary",
-                    key="dl_alocacao",
+                st.info(
+                    "ℹ Importe primeiro o arquivo de **Alocação** (De Tabela → "
+                    f"`{ALOC_TABELA}`) e depois o de **Eventos** (De Lançamentos)."
                 )
-        if st.session_state.txt_aloc is not None:
-            st.info(
-                "ℹ Importe primeiro o arquivo de **Alocação** (De Tabela → "
-                f"`{ALOC_TABELA}`) e depois o de **Eventos** (De Lançamentos)."
-            )
 
         if st.session_state.txt_conv is not None:
             with st.expander("🔎 Pré-visualizar TXT de Eventos"):
